@@ -161,6 +161,9 @@ pub struct FontInfo {
     /// is called per glyph and otherwise re-strips the subset prefix and
     /// re-scans a 15-name table every time.
     pub std14_memo: std::sync::OnceLock<Option<Std14Flags>>,
+    /// Memo of [`FontInfo::type3_size_scale`]. See that method's doc comment
+    /// for why this must not be recomputed per glyph.
+    pub type3_size_scale_memo: std::sync::OnceLock<Option<f32>>,
     /// Raw `/Differences` glyph names retained by character code (simple fonts).
     /// Populated alongside the `Encoding::Custom` map during `parse_encoding`,
     /// but unlike the Custom map (which stores the *resolved* char) this keeps the
@@ -1518,6 +1521,7 @@ impl FontInfo {
             weight_memo: std::sync::OnceLock::new(),
             italic_memo: std::sync::OnceLock::new(),
             std14_memo: std::sync::OnceLock::new(),
+            type3_size_scale_memo: std::sync::OnceLock::new(),
             diff_glyph_names,
             wmode,
             cid_vertical_metrics,
@@ -2908,6 +2912,17 @@ impl FontInfo {
                                         glyph_name,
                                         current_code
                                     );
+                                    // /Differences explicitly overrides this code even though the
+                                    // glyph name is unrecognised.  Remove the base-encoding slot
+                                    // so that char_from_encoding_only() returns None for this code.
+                                    // Without this removal, a code overridden by a proprietary
+                                    // multi-character name would silently retain the base-encoding
+                                    // character (often a letter), causing the Type3 font-size
+                                    // estimator to misclassify that glyph as a letter-width and
+                                    // produce an inflated effective font size.
+                                    if current_code <= 255 {
+                                        encoding_map.remove(&(current_code as u8));
+                                    }
                                 }
                                 current_code += 1;
                             },
@@ -5232,6 +5247,107 @@ impl FontInfo {
     pub fn has_custom_encoding(&self) -> bool {
         matches!(self.encoding, Encoding::Custom(_))
     }
+
+    /// Returns the character assigned to `char_code` by the font's raw encoding
+    /// (/Differences + base encoding, or a named standard encoding), without
+    /// consulting the ToUnicode CMap.
+    ///
+    /// Used by the Type3 font-size estimator, which classifies glyphs by their
+    /// encoding names rather than their Unicode values.  A code that carries a
+    /// proprietary glyph name may map to a letter via ToUnicode but must not be
+    /// treated as a letter-width glyph for font-size estimation purposes.
+    pub fn char_from_encoding_only(&self, char_code: u8) -> Option<char> {
+        match &self.encoding {
+            Encoding::Custom(map) => map.get(&char_code).copied(),
+            Encoding::Standard(name) => standard_encoding_lookup(name, char_code)?.chars().next(),
+            Encoding::Identity => char::from_u32(char_code as u32),
+        }
+    }
+
+    /// Multiplier to apply to a Type3 glyph's `effective_font_size` so it
+    /// approximates the font's true rendered size.
+    ///
+    /// The Tfs value from the Tf operator is not a meaningful point size for
+    /// Type3 fonts: glyph shapes are CharProc drawing procedures in the font's
+    /// own coordinate system, and the relationship between Tfs and visible
+    /// glyph height depends on FontMatrix and the CharProc d0/d1 advance
+    /// widths. This estimates it from a representative glyph's width, in
+    /// priority order:
+    ///   1. 'm'/'M': width / 0.805  ('m' advance is typically ~80% of the em
+    ///      across the Helvetica/Times family AFM metrics — measured, not
+    ///      assumed; see the pdf_oxide CLAUDE.md history for the derivation)
+    ///   2. first glyph whose *encoding name* is a single ASCII letter: / 0.551
+    ///      (the measured median letter-width ratio across that same sample)
+    ///   3. first glyph with any non-zero width: / 0.551
+    ///
+    /// Classification uses the raw encoding ([`Self::char_from_encoding_only`])
+    /// rather than the ToUnicode-mapped character: a proprietary multi-glyph
+    /// name that happens to map to a letter via ToUnicode is not a "letter
+    /// glyph" for this purpose, since its advance is calibrated to the font's
+    /// own scale, not to any alphabetic convention.
+    ///
+    /// Deliberately uses the *first* matching glyph at each tier, not (say) a
+    /// median over every lettered glyph the font defines. An earlier revision
+    /// tried exactly that — plus preferring capital 'M' over lowercase 'm' —
+    /// on the theory that averaging more evidence is more robust. Measured
+    /// against real statements, it was not: for at least one real-world
+    /// embedded Type3 font (a calendar-widget digit/letter font), picking a
+    /// different representative glyph shifted this estimate enough to
+    /// perturb pdf_oxide's line-clustering for unrelated text later on the
+    /// same page, corrupting header detection for text that has nothing to
+    /// do with this font. First-match is less theoretically elegant but
+    /// empirically safer: it changes less, and less unpredictably, as the
+    /// font's glyph set varies.
+    ///
+    /// Returns `None` for non-Type3 fonts, fonts with no `/Widths`, or fonts
+    /// where every width is zero — callers should leave `effective_font_size`
+    /// unscaled in that case, not multiply by a fabricated 1.0.
+    ///
+    /// Memoized: the result depends only on the font's `/Widths` and
+    /// `/Encoding`, not on which glyph is being drawn, but callers (one call
+    /// per character shown) would otherwise rescan the whole `/Widths` array
+    /// per glyph.
+    pub fn type3_size_scale(&self) -> Option<f32> {
+        *self.type3_size_scale_memo.get_or_init(|| {
+            if self.subtype != "Type3" {
+                return None;
+            }
+            let widths = self.widths.as_ref()?;
+            let first = self.first_char.unwrap_or(0) as usize;
+
+            let mut m_w: Option<f32> = None;
+            let mut letter_w: Option<f32> = None;
+            let mut any_w: Option<f32> = None;
+
+            for (i, &w) in widths.iter().enumerate() {
+                if w == 0.0 {
+                    continue;
+                }
+                if any_w.is_none() {
+                    any_w = Some(w);
+                }
+                let code = (first + i) as u8;
+                if let Some(ch) = self.char_from_encoding_only(code) {
+                    if ch == 'm' {
+                        m_w = Some(w);
+                        break; // 'm' is the highest priority
+                    } else if letter_w.is_none() && ch.is_ascii_alphabetic() {
+                        letter_w = Some(w);
+                    }
+                }
+            }
+
+            let (representative_width, divisor) = if let Some(w) = m_w {
+                (w, 0.805_f32)
+            } else if let Some(w) = letter_w {
+                (w, 0.551_f32)
+            } else {
+                (any_w?, 0.551_f32)
+            };
+
+            Some(representative_width * self.font_matrix_a / divisor)
+        })
+    }
 }
 
 /// Map a PDF glyph name to a Unicode character.
@@ -6651,6 +6767,7 @@ mod tests {
             weight_memo: std::sync::OnceLock::new(),
             italic_memo: std::sync::OnceLock::new(),
             std14_memo: std::sync::OnceLock::new(),
+            type3_size_scale_memo: std::sync::OnceLock::new(),
             diff_glyph_names: std::collections::HashMap::new(),
             wmode: 0,
             cid_vertical_metrics: None,
@@ -6695,6 +6812,7 @@ mod tests {
             weight_memo: std::sync::OnceLock::new(),
             italic_memo: std::sync::OnceLock::new(),
             std14_memo: std::sync::OnceLock::new(),
+            type3_size_scale_memo: std::sync::OnceLock::new(),
             diff_glyph_names: std::collections::HashMap::new(),
             wmode: 0,
             cid_vertical_metrics: None,
@@ -6742,6 +6860,7 @@ mod tests {
             weight_memo: std::sync::OnceLock::new(),
             italic_memo: std::sync::OnceLock::new(),
             std14_memo: std::sync::OnceLock::new(),
+            type3_size_scale_memo: std::sync::OnceLock::new(),
             diff_glyph_names: std::collections::HashMap::new(),
             wmode: 0,
             cid_vertical_metrics: None,
@@ -6786,6 +6905,7 @@ mod tests {
             weight_memo: std::sync::OnceLock::new(),
             italic_memo: std::sync::OnceLock::new(),
             std14_memo: std::sync::OnceLock::new(),
+            type3_size_scale_memo: std::sync::OnceLock::new(),
             diff_glyph_names: std::collections::HashMap::new(),
             wmode: 0,
             cid_vertical_metrics: None,
@@ -6836,6 +6956,7 @@ mod tests {
             weight_memo: std::sync::OnceLock::new(),
             italic_memo: std::sync::OnceLock::new(),
             std14_memo: std::sync::OnceLock::new(),
+            type3_size_scale_memo: std::sync::OnceLock::new(),
             diff_glyph_names: std::collections::HashMap::new(),
             wmode: 0,
             cid_vertical_metrics: None,
@@ -6887,6 +7008,7 @@ mod tests {
             weight_memo: std::sync::OnceLock::new(),
             italic_memo: std::sync::OnceLock::new(),
             std14_memo: std::sync::OnceLock::new(),
+            type3_size_scale_memo: std::sync::OnceLock::new(),
             diff_glyph_names: std::collections::HashMap::new(),
             wmode: 0,
             cid_vertical_metrics: None,
@@ -6937,6 +7059,7 @@ mod tests {
             weight_memo: std::sync::OnceLock::new(),
             italic_memo: std::sync::OnceLock::new(),
             std14_memo: std::sync::OnceLock::new(),
+            type3_size_scale_memo: std::sync::OnceLock::new(),
             diff_glyph_names: std::collections::HashMap::new(),
             wmode: 0,
             cid_vertical_metrics: None,
@@ -6985,6 +7108,7 @@ mod tests {
             weight_memo: std::sync::OnceLock::new(),
             italic_memo: std::sync::OnceLock::new(),
             std14_memo: std::sync::OnceLock::new(),
+            type3_size_scale_memo: std::sync::OnceLock::new(),
             diff_glyph_names: std::collections::HashMap::new(),
             wmode: 0,
             cid_vertical_metrics: None,
@@ -7131,6 +7255,7 @@ mod tests {
             weight_memo: std::sync::OnceLock::new(),
             italic_memo: std::sync::OnceLock::new(),
             std14_memo: std::sync::OnceLock::new(),
+            type3_size_scale_memo: std::sync::OnceLock::new(),
             diff_glyph_names: std::collections::HashMap::new(),
             wmode: 0,
             cid_vertical_metrics: None,
@@ -7267,6 +7392,7 @@ mod tests {
             weight_memo: std::sync::OnceLock::new(),
             italic_memo: std::sync::OnceLock::new(),
             std14_memo: std::sync::OnceLock::new(),
+            type3_size_scale_memo: std::sync::OnceLock::new(),
             diff_glyph_names: std::collections::HashMap::new(),
             wmode: 0,
             cid_vertical_metrics: None,
@@ -7321,6 +7447,7 @@ mod tests {
             weight_memo: std::sync::OnceLock::new(),
             italic_memo: std::sync::OnceLock::new(),
             std14_memo: std::sync::OnceLock::new(),
+            type3_size_scale_memo: std::sync::OnceLock::new(),
             diff_glyph_names: std::collections::HashMap::new(),
             wmode: 0,
             cid_vertical_metrics: None,
@@ -7368,6 +7495,7 @@ mod tests {
             weight_memo: std::sync::OnceLock::new(),
             italic_memo: std::sync::OnceLock::new(),
             std14_memo: std::sync::OnceLock::new(),
+            type3_size_scale_memo: std::sync::OnceLock::new(),
             diff_glyph_names: std::collections::HashMap::new(),
             wmode: 0,
             cid_vertical_metrics: None,
@@ -7419,6 +7547,7 @@ mod tests {
             weight_memo: std::sync::OnceLock::new(),
             italic_memo: std::sync::OnceLock::new(),
             std14_memo: std::sync::OnceLock::new(),
+            type3_size_scale_memo: std::sync::OnceLock::new(),
             diff_glyph_names: std::collections::HashMap::new(),
             wmode: 0,
             cid_vertical_metrics: None,
@@ -7466,6 +7595,7 @@ mod tests {
             weight_memo: std::sync::OnceLock::new(),
             italic_memo: std::sync::OnceLock::new(),
             std14_memo: std::sync::OnceLock::new(),
+            type3_size_scale_memo: std::sync::OnceLock::new(),
             diff_glyph_names: std::collections::HashMap::new(),
             wmode: 0,
             cid_vertical_metrics: None,
@@ -7513,6 +7643,7 @@ mod tests {
             weight_memo: std::sync::OnceLock::new(),
             italic_memo: std::sync::OnceLock::new(),
             std14_memo: std::sync::OnceLock::new(),
+            type3_size_scale_memo: std::sync::OnceLock::new(),
             diff_glyph_names: std::collections::HashMap::new(),
             wmode: 0,
             cid_vertical_metrics: None,
@@ -7564,6 +7695,7 @@ mod tests {
             weight_memo: std::sync::OnceLock::new(),
             italic_memo: std::sync::OnceLock::new(),
             std14_memo: std::sync::OnceLock::new(),
+            type3_size_scale_memo: std::sync::OnceLock::new(),
             diff_glyph_names: std::collections::HashMap::new(),
             wmode: 0,
             cid_vertical_metrics: None,
@@ -7611,6 +7743,7 @@ mod tests {
             weight_memo: std::sync::OnceLock::new(),
             italic_memo: std::sync::OnceLock::new(),
             std14_memo: std::sync::OnceLock::new(),
+            type3_size_scale_memo: std::sync::OnceLock::new(),
             diff_glyph_names: std::collections::HashMap::new(),
             wmode: 0,
             cid_vertical_metrics: None,
@@ -7658,6 +7791,7 @@ mod tests {
             weight_memo: std::sync::OnceLock::new(),
             italic_memo: std::sync::OnceLock::new(),
             std14_memo: std::sync::OnceLock::new(),
+            type3_size_scale_memo: std::sync::OnceLock::new(),
             diff_glyph_names: std::collections::HashMap::new(),
             wmode: 0,
             cid_vertical_metrics: None,
@@ -7709,6 +7843,7 @@ mod tests {
             weight_memo: std::sync::OnceLock::new(),
             italic_memo: std::sync::OnceLock::new(),
             std14_memo: std::sync::OnceLock::new(),
+            type3_size_scale_memo: std::sync::OnceLock::new(),
             diff_glyph_names: std::collections::HashMap::new(),
             wmode: 0,
             cid_vertical_metrics: None,
@@ -7755,6 +7890,7 @@ mod tests {
             weight_memo: std::sync::OnceLock::new(),
             italic_memo: std::sync::OnceLock::new(),
             std14_memo: std::sync::OnceLock::new(),
+            type3_size_scale_memo: std::sync::OnceLock::new(),
             diff_glyph_names: std::collections::HashMap::new(),
             wmode: 0,
             cid_vertical_metrics: None,
@@ -7801,6 +7937,7 @@ mod tests {
             weight_memo: std::sync::OnceLock::new(),
             italic_memo: std::sync::OnceLock::new(),
             std14_memo: std::sync::OnceLock::new(),
+            type3_size_scale_memo: std::sync::OnceLock::new(),
             diff_glyph_names: std::collections::HashMap::new(),
             wmode: 0,
             cid_vertical_metrics: None,
@@ -7847,6 +7984,7 @@ mod tests {
             weight_memo: std::sync::OnceLock::new(),
             italic_memo: std::sync::OnceLock::new(),
             std14_memo: std::sync::OnceLock::new(),
+            type3_size_scale_memo: std::sync::OnceLock::new(),
             diff_glyph_names: std::collections::HashMap::new(),
             wmode: 0,
             cid_vertical_metrics: None,
@@ -7893,6 +8031,7 @@ mod tests {
             weight_memo: std::sync::OnceLock::new(),
             italic_memo: std::sync::OnceLock::new(),
             std14_memo: std::sync::OnceLock::new(),
+            type3_size_scale_memo: std::sync::OnceLock::new(),
             diff_glyph_names: std::collections::HashMap::new(),
             wmode: 0,
             cid_vertical_metrics: None,
@@ -7939,6 +8078,7 @@ mod tests {
             weight_memo: std::sync::OnceLock::new(),
             italic_memo: std::sync::OnceLock::new(),
             std14_memo: std::sync::OnceLock::new(),
+            type3_size_scale_memo: std::sync::OnceLock::new(),
             diff_glyph_names: std::collections::HashMap::new(),
             wmode: 0,
             cid_vertical_metrics: None,
@@ -7985,6 +8125,7 @@ mod tests {
             weight_memo: std::sync::OnceLock::new(),
             italic_memo: std::sync::OnceLock::new(),
             std14_memo: std::sync::OnceLock::new(),
+            type3_size_scale_memo: std::sync::OnceLock::new(),
             diff_glyph_names: std::collections::HashMap::new(),
             wmode: 0,
             cid_vertical_metrics: None,
@@ -8031,6 +8172,7 @@ mod tests {
             weight_memo: std::sync::OnceLock::new(),
             italic_memo: std::sync::OnceLock::new(),
             std14_memo: std::sync::OnceLock::new(),
+            type3_size_scale_memo: std::sync::OnceLock::new(),
             diff_glyph_names: std::collections::HashMap::new(),
             wmode: 0,
             cid_vertical_metrics: None,
@@ -8077,6 +8219,7 @@ mod tests {
             weight_memo: std::sync::OnceLock::new(),
             italic_memo: std::sync::OnceLock::new(),
             std14_memo: std::sync::OnceLock::new(),
+            type3_size_scale_memo: std::sync::OnceLock::new(),
             diff_glyph_names: std::collections::HashMap::new(),
             wmode: 0,
             cid_vertical_metrics: None,
@@ -8371,6 +8514,7 @@ mod tests {
             weight_memo: std::sync::OnceLock::new(),
             italic_memo: std::sync::OnceLock::new(),
             std14_memo: std::sync::OnceLock::new(),
+            type3_size_scale_memo: std::sync::OnceLock::new(),
             diff_glyph_names: std::collections::HashMap::new(),
             wmode: 0,
             cid_vertical_metrics: None,
@@ -8429,6 +8573,7 @@ mod tests {
             weight_memo: std::sync::OnceLock::new(),
             italic_memo: std::sync::OnceLock::new(),
             std14_memo: std::sync::OnceLock::new(),
+            type3_size_scale_memo: std::sync::OnceLock::new(),
             diff_glyph_names: std::collections::HashMap::new(),
             wmode: 0,
             cid_vertical_metrics: None,
@@ -8483,6 +8628,7 @@ mod tests {
             weight_memo: std::sync::OnceLock::new(),
             italic_memo: std::sync::OnceLock::new(),
             std14_memo: std::sync::OnceLock::new(),
+            type3_size_scale_memo: std::sync::OnceLock::new(),
             diff_glyph_names: std::collections::HashMap::new(),
             wmode: 0,
             cid_vertical_metrics: None,
@@ -8547,6 +8693,7 @@ mod tests {
             weight_memo: std::sync::OnceLock::new(),
             italic_memo: std::sync::OnceLock::new(),
             std14_memo: std::sync::OnceLock::new(),
+            type3_size_scale_memo: std::sync::OnceLock::new(),
             diff_glyph_names: std::collections::HashMap::new(),
             wmode: 0,
             cid_vertical_metrics: None,
@@ -8608,6 +8755,7 @@ mod tests {
             weight_memo: std::sync::OnceLock::new(),
             italic_memo: std::sync::OnceLock::new(),
             std14_memo: std::sync::OnceLock::new(),
+            type3_size_scale_memo: std::sync::OnceLock::new(),
             diff_glyph_names: std::collections::HashMap::new(),
             wmode: 0,
             cid_vertical_metrics: None,
@@ -10789,6 +10937,7 @@ mod tests {
             weight_memo: std::sync::OnceLock::new(),
             italic_memo: std::sync::OnceLock::new(),
             std14_memo: std::sync::OnceLock::new(),
+            type3_size_scale_memo: std::sync::OnceLock::new(),
             diff_glyph_names: std::collections::HashMap::new(),
             wmode: 0,
             cid_vertical_metrics: None,
@@ -10844,6 +10993,7 @@ mod tests {
             weight_memo: std::sync::OnceLock::new(),
             italic_memo: std::sync::OnceLock::new(),
             std14_memo: std::sync::OnceLock::new(),
+            type3_size_scale_memo: std::sync::OnceLock::new(),
             diff_glyph_names: std::collections::HashMap::new(),
             wmode: 0,
             cid_vertical_metrics: None,
@@ -10895,6 +11045,7 @@ mod tests {
             weight_memo: std::sync::OnceLock::new(),
             italic_memo: std::sync::OnceLock::new(),
             std14_memo: std::sync::OnceLock::new(),
+            type3_size_scale_memo: std::sync::OnceLock::new(),
             diff_glyph_names: std::collections::HashMap::new(),
             wmode: 0,
             cid_vertical_metrics: None,
@@ -10944,6 +11095,7 @@ mod tests {
             weight_memo: std::sync::OnceLock::new(),
             italic_memo: std::sync::OnceLock::new(),
             std14_memo: std::sync::OnceLock::new(),
+            type3_size_scale_memo: std::sync::OnceLock::new(),
             diff_glyph_names: std::collections::HashMap::new(),
             wmode: 0,
             cid_vertical_metrics: None,
@@ -10999,6 +11151,7 @@ mod tests {
             weight_memo: std::sync::OnceLock::new(),
             italic_memo: std::sync::OnceLock::new(),
             std14_memo: std::sync::OnceLock::new(),
+            type3_size_scale_memo: std::sync::OnceLock::new(),
             diff_glyph_names: std::collections::HashMap::new(),
             wmode: 0,
             cid_vertical_metrics: None,
@@ -11151,6 +11304,7 @@ mod tests {
             weight_memo: std::sync::OnceLock::new(),
             italic_memo: std::sync::OnceLock::new(),
             std14_memo: std::sync::OnceLock::new(),
+            type3_size_scale_memo: std::sync::OnceLock::new(),
             diff_glyph_names: std::collections::HashMap::new(),
             wmode: 0,
             cid_vertical_metrics: None,

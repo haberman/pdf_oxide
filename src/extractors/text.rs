@@ -8974,8 +8974,18 @@ impl<'doc> TextExtractor<'doc> {
 
             // Calculate effective font size
             let combined_char = ctm.multiply(&text_matrix);
-            let effective_font_size = font_size
+            let mut effective_font_size = font_size
                 * (combined_char.d * combined_char.d + combined_char.b * combined_char.b).sqrt();
+
+            // Type3 font-size estimation: Tfs is not a meaningful rendered point
+            // size for Type3 fonts, so estimate the effective size from a
+            // representative glyph's width instead. See
+            // `FontInfo::type3_size_scale` for the full rationale; the scan over
+            // `/Widths` is memoized there since it depends only on the font, not
+            // on which glyph is being drawn here.
+            if let Some(scale) = font.and_then(|f| f.type3_size_scale()) {
+                effective_font_size *= scale;
+            }
 
             // Calculate character dimensions using accurate glyph width
             let glyph_width_font_units = if let Some(font) = font {
@@ -9475,6 +9485,7 @@ mod tests {
             weight_memo: std::sync::OnceLock::new(),
             italic_memo: std::sync::OnceLock::new(),
             std14_memo: std::sync::OnceLock::new(),
+            type3_size_scale_memo: std::sync::OnceLock::new(),
             diff_glyph_names: std::collections::HashMap::new(),
             wmode: 0,
             cid_vertical_metrics: None,
